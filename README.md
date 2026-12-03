@@ -1,48 +1,53 @@
 # Team Scheduler
 
-Availability poll for the **Captioning**, **Pressbooks**, and **Documents** teams. Static page plus two Netlify Functions that store responses in [Netlify Blobs](https://docs.netlify.com/build/data-and-storage/netlify-blobs). No database or build step.
+Availability poll for the **Captioning**, **Pressbooks**, and **Documents** teams. Each person picks a team and marks 30-minute blocks (8:00 AM to 4:00 PM, Monday to Friday) as Free or Busy. An admin view lists every response, sorts and filters by project team, and finds meeting times. Static page plus four Netlify Functions that store responses in [Netlify Blobs](https://docs.netlify.com/build/data-and-storage/netlify-blobs). No database or build step.
 
 ```
 public/
-  index.html, styles.css, app.js   front end
-  config.js                        teams, days, hours (shared with the functions)
+  index.html, styles.css, app.js    front end
+  config.js                         teams, days, time range (shared with the functions)
 netlify/
-  functions/get-responses.mjs      GET  /.netlify/functions/get-responses?gid=<team>
-  functions/save-response.mjs      POST /.netlify/functions/save-response
-  lib/handlers.mjs                 validation + storage logic
-test/handlers.test.mjs             server tests (npm test)
+  functions/get-response.mjs        GET  one person's own response (team + email)
+  functions/save-response.mjs       POST save a response
+  functions/admin-responses.mjs     GET  every response (needs admin code)
+  functions/admin-delete.mjs        POST delete a response (needs admin code)
+  lib/handlers.mjs                  validation + storage logic
+test/handlers.test.mjs              server tests (npm test)
 ```
 
 ## Deploy
 
-1. Create a GitHub repository and push this folder to it.
-2. In Netlify: **Add new site → Import an existing project**, pick the repo. `netlify.toml` already sets the publish folder (`public`) and functions folder. Leave the build command empty.
-3. Deploy. Blobs needs no extra configuration inside Netlify Functions.
+1. Push this folder's contents to the **root** of a GitHub repository (`netlify.toml` must be at the top level).
+2. In Netlify: **Add new site, Import an existing project**, pick the repo. `netlify.toml` already sets the publish folder (`public`) and functions folder. Leave the build command empty.
+3. **Set the admin code.** In Netlify go to **Project configuration, Environment variables**, add a variable named `ADMIN_CODE`, and mark it as containing secret values. Choose a long code. Netlify says [environment variable changes need a new build and deploy](https://docs.netlify.com/build/environment-variables/get-started/) to take effect, so trigger a deploy afterward. Until `ADMIN_CODE` is set, admin access is off; there is no default code.
 
-Each team has its own link: `https://<your-site>.netlify.app/#captioning`, `#pressbooks`, `#documents`.
+## How it works
+
+- **My availability tab:** enter name, UVA email, and project team, then load the grid. An existing response for that team and email loads for editing. Select a block to flip it, or press and drag with a mouse to paint several. The **Quick fill a day** buttons mark a whole day Free or Busy.
+- **Admin tab:** enter the admin code. The roster sorts by project team by default (then by name). Column header buttons sort by team, name, last updated, or free blocks. A team menu filters the list. Edit opens a response in the grid; Delete removes it.
+- **Team overlap tab** (appears after unlocking admin): pick a team, or all teams for a whole-group time, and a meeting length. It lists the times with the most people free and shows a count for every block. "All teams" counts a person on several teams once.
+- Respondents only ever see their own response. The admin code is sent in a request header over HTTPS and kept in the admin's browser tab (session storage) until it closes or they lock the view.
 
 ## Local development
 
 ```
 npm install
-npx netlify-cli dev      # uses a sandboxed local blob store, separate from production data
+ADMIN_CODE=test npx netlify-cli dev   # sandboxed local blob store, separate from production data
 npm test
 ```
 
 ## Customize
 
-Edit `public/config.js`: team names and descriptions, days, hours, `MIN_RESPONSES` (responses needed before "best time" shows; currently 3), `EMAIL_DOMAIN`, and each team's `currentSlot` (e.g. `'mon-9'`) to mark an existing meeting time. The server validates against the same file, so a changed grid is accepted automatically.
-
-To add a team, add an entry to `TEAMS`. Its `id` is the storage prefix; don't rename an `id` after people have responded or their responses are orphaned.
+Edit `public/config.js`: team names, days, and `START_HOUR` / `END_HOUR` / `STEP_MIN` (currently 8 to 16 in 30-minute steps). The server validates against the same file, so a changed grid is accepted automatically. Changing the grid or a team `id` orphans responses already saved under the old slot IDs or team.
 
 ## Known limits (read before sharing widely)
 
-- **No authentication.** Anyone with the link can see every name and email, and can overwrite a response by submitting the same email. Fine for an internal team link; not for anything sensitive. Check Netlify's docs for site access-control options on your plan.
-- Responses are keyed by email. A participant can edit only from the browser that saved the response (it remembers them in localStorage). "Not you?" clears that memory but does not delete the saved response.
-- There is no in-app delete or admin view. Remove entries through Netlify Blobs (store: `team-scheduler-responses`).
-- Writes are last-write-wins ([Netlify docs](https://docs.netlify.com/build/data-and-storage/netlify-blobs)). Two people saving the same email at once is the only collision case.
-- The page loads IBM Plex Sans from Google Fonts. Remove the `<link>` in `index.html` to avoid the third-party request; the font stack falls back to system fonts.
+- **No per-person login.** Anyone who knows someone's UVA email and team can load or overwrite that response. Only the admin can delete. Fine for an internal team link; not for anything sensitive.
+- **Admin code is a shared secret,** not an account. Failed guesses are slowed by a short delay, not locked out. Use a long code and change it if it leaks.
+- Writes are last-write-wins ([Netlify docs](https://docs.netlify.com/build/data-and-storage/netlify-blobs)). Two saves for the same email and team at the same moment would collide.
+- Data from the first version of this tool is stored under a different blob store name and does not appear here.
+- The page loads IBM Plex fonts from Google Fonts. Remove the `<link>` tags in `index.html` to avoid the third-party request; the font stack falls back to system fonts.
 
 ## Accessibility (WCAG 2.1 AA)
 
-Colour pairs were computed, not estimated. Structure: tab pattern with arrow-key navigation, real `<button>`s for vote cells, table with `caption`, `colgroup` and row headers, scrollable table region reachable by keyboard, skip link, visible focus, status messages via a live region, reduced-motion support. Not done: screen-reader testing (NVDA/JAWS/VoiceOver) and an axe/Lighthouse run in a real browser. Do both before relying on this.
+Color pairs and component borders were computed, not estimated. Free and Busy are shown as words as well as color. Structure: real tables with row and column headers, one tab stop per grid with arrow-key movement, tabs with arrow-key navigation, labeled form fields with inline errors, status messages in a live region, skip link, visible focus, reduced-motion support. Not done: screen-reader testing (NVDA, JAWS, VoiceOver) and an axe or Lighthouse run in a real browser. Do both before relying on this.

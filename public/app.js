@@ -1,427 +1,560 @@
-import { TEAMS, SLOTS, DAYS, MIN_RESPONSES, EMAIL_DOMAIN } from './config.js';
+import { TEAMS, SLOTS, DAYS, EMAIL_DOMAIN, rangeLabel } from './config.js';
 
 const API = '/.netlify/functions';
-const LS_PREFIX = 'team-scheduler:v1:';
-const LABEL = { yes: 'available', ifneed: 'if needed', no: 'unavailable' };
-const SYMBOL = { yes: '✓', ifneed: '~', no: '' };
-const AVATARS = [
-  ['#C8CBD2', '#232D4B'], ['#F9DCBF', '#7a3d00'], ['#BFE7F7', '#005f8a'], ['#C9F2F4', '#0d585c'],
-  ['#D8EED1', '#1a3a10'], ['#FBCFDA', '#8b1a35'], ['#dde0f5', '#2d3a8a'],
-];
+const SS_ADMIN = 'team-scheduler:admin';
 const EMAIL_RE = new RegExp(`^[^\\s@]+@${EMAIL_DOMAIN.replace(/\./g, '\\.')}$`, 'i');
 
-const byId = Object.fromEntries(TEAMS.map((t) => [t.id, t]));
-const state = {};
 const $ = (id) => document.getElementById(id);
+const teamLabel = (gid) => TEAMS.find((t) => t.id === gid)?.label || gid;
+const SLOT_BY_ID = Object.fromEntries(SLOTS.map((s) => [s.id, s]));
+const SLOTS_BY_DAY = Object.fromEntries(DAYS.map((d) => [d.id, SLOTS.filter((s) => s.dayId === d.id)]));
+const ROWS = SLOTS_BY_DAY[DAYS[0].id].length;
 
-/* ---------- helpers ---------- */
-// All user-supplied text (names, emails, comments) goes through esc() before it
-// touches innerHTML.
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) =>
-  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const isValidEmail = (v) => EMAIL_RE.test((v || '').trim());
-const cycle = (v) => (v === 'yes' ? 'ifneed' : v === 'ifneed' ? 'no' : 'yes');
-const initials = (n) => (n || '').split(' ').filter(Boolean).map((w) => w[0]).join('').slice(0, 2).toUpperCase() || '?';
+// All user-supplied text (names, emails) is only ever put on the page with textContent.
+function el(tag, props = {}, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === 'class') n.className = v;
+    else if (k === 'text') n.textContent = v;
+    else if (k === 'type' || k === 'value' || k === 'checked' || k === 'name' || k === 'id') n[k] = v;
+    else n.setAttribute(k, v);
+  }
+  n.append(...kids.flat());
+  return n;
+}
 
-const lsKey = (gid) => LS_PREFIX + gid;
-function saveMyRecord(gid, rec) { try { localStorage.setItem(lsKey(gid), JSON.stringify(rec)); } catch { /* storage unavailable */ } }
-function loadMyRecord(gid) { try { return JSON.parse(localStorage.getItem(lsKey(gid))); } catch { return null; } }
-function clearMyRecord(gid) { try { localStorage.removeItem(lsKey(gid)); } catch { /* ignore */ } }
-
-let toastTimer;
-function showToast(msg) {
-  const t = $('toast');
-  t.textContent = msg;
-  t.classList.add('show');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove('show'), 6000);
+/* ---------- status line (live region) ---------- */
+function say(msg, kind = 'info') {
+  const s = $('status');
+  s.textContent = msg;
+  s.className = msg ? `status-msg ${kind}` : 'status-msg';
 }
 
 /* ---------- network ---------- */
-async function fetchResponses(gid) {
-  const r = await fetch(`${API}/get-responses?gid=${encodeURIComponent(gid)}`, { cache: 'no-store' });
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  return (await r.json()).participants || [];
-}
-async function postResponse(gid, rec) {
-  const r = await fetch(`${API}/save-response`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ gid, ...rec }),
-  });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
-  return d.participant;
-}
-
-/* ---------- state ---------- */
-function newState() {
-  return { participants: [], myIndex: -1, votes: {}, nameDraft: '', emailDraft: '',
-           dirty: false, saving: false, justSubmitted: false, loadError: false };
-}
-
-// Merge server data into state. Unsaved edits (dirty) are never overwritten.
-function applyServer(gid, participants) {
-  const s = state[gid];
-  s.participants = participants;
-  const local = loadMyRecord(gid);
-  const email = (local?.email || '').toLowerCase();
-  s.myIndex = email ? participants.findIndex((p) => (p.email || '').toLowerCase() === email) : -1;
-  if (s.dirty) return;
-  const src = s.myIndex >= 0 ? participants[s.myIndex] : local;
-  if (src) {
-    s.votes = { ...(src.votes || {}) };
-    s.nameDraft = src.name || '';
-    s.emailDraft = src.email || '';
-  }
-}
-
-async function refresh(gid) {
-  const s = state[gid];
-  try {
-    applyServer(gid, await fetchResponses(gid));
-    s.loadError = false;
-  } catch (e) {
-    console.warn('Could not load responses for', gid, e);
-    s.loadError = true;
-    applyServer(gid, s.participants);
-  }
-}
-
-const votesOf = (gid, i) => (i === state[gid].myIndex ? state[gid].votes : state[gid].participants[i].votes || {});
-
-function scoreSlot(gid, sid) {
-  let yes = 0, ifneed = 0;
-  state[gid].participants.forEach((_, i) => {
-    const v = votesOf(gid, i)[sid];
-    if (v === 'yes') yes++; else if (v === 'ifneed') ifneed++;
-  });
-  return { yes, ifneed, total: yes + ifneed * 0.5 };
-}
-
-function canSubmit(gid) {
-  const s = state[gid];
-  const hasYes = Object.values(s.votes).includes('yes');
-  if (s.myIndex >= 0) {
-    return hasYes
-      ? { ok: true, hint: 'Update your votes above, then save' }
-      : { ok: false, hint: 'Mark at least one slot as available (✓) to save changes' };
-  }
-  const hasName = s.nameDraft.trim().length > 0;
-  const hasEmail = isValidEmail(s.emailDraft);
-  if (!hasName && !hasEmail) return { ok: false, hint: 'Enter your name and UVA email above to vote' };
-  if (!hasName) return { ok: false, hint: 'Please enter your full name' };
-  if (!hasEmail) return { ok: false, hint: `Please enter a valid @${EMAIL_DOMAIN} email` };
-  if (!hasYes) return { ok: false, hint: 'Mark at least one slot as available (✓) to submit' };
-  return { ok: true, hint: 'Ready. Select Add my availability to save' };
-}
-
-// Updates the submit button + email error without re-rendering (keeps focus/typing intact).
-function updateSubmitState(gid) {
-  const s = state[gid];
-  const btn = $('submit-' + gid), hint = $('hint-' + gid);
-  if (!btn) return;
-  const { ok, hint: text } = canSubmit(gid);
-  btn.setAttribute('aria-disabled', String(!ok));
-  if (hint) hint.textContent = text;
-  const eEl = $('email-' + gid), err = $('email-err-' + gid);
-  if (eEl && err) {
-    const bad = s.myIndex < 0 && s.emailDraft.trim().length > 0 && !isValidEmail(s.emailDraft);
-    eEl.classList.toggle('input-error', bad);
-    eEl.setAttribute('aria-invalid', String(bad));
-    err.textContent = bad ? `Please enter a valid @${EMAIL_DOMAIN} email address.` : '';
-  }
-}
-
-/* ---------- rendering ---------- */
-const vicon = (v) => `<span class="vicon v-${v}" aria-hidden="true">${SYMBOL[v]}</span>`;
-
-function captureFocus(panel) {
-  const a = document.activeElement;
-  if (!a || !panel.contains(a)) return null;
-  let sel = null;
-  if (a.id) sel = '#' + a.id;
-  else if (a.dataset.slot) sel = `[data-slot="${a.dataset.slot}"]`;
-  else if (a.dataset.action) sel = `[data-action="${a.dataset.action}"]`;
-  if (!sel) return null;
-  return { sel, s: a.selectionStart, e: a.selectionEnd };
-}
-function restoreFocus(panel, info) {
-  const el = info && panel.querySelector(info.sel);
-  if (!el) return;
-  el.focus({ preventScroll: true });
-  if (typeof info.s === 'number' && el.setSelectionRange) { try { el.setSelectionRange(info.s, info.e); } catch { /* not a text field */ } }
-}
-
-function renderGroup(gid) {
-  const t = byId[gid], s = state[gid], panel = $('panel-' + gid);
-  const PP = s.participants, n = PP.length, mine = s.myIndex >= 0;
-
-  const focusInfo = captureFocus(panel);
-  const oldWrap = panel.querySelector('.table-wrap');
-  const scrollLeft = oldWrap?.scrollLeft || 0, scrollTop = oldWrap?.scrollTop || 0;
-
-  const scores = Object.fromEntries(SLOTS.map((sl) => [sl.id, scoreSlot(gid, sl.id)]));
-  let top = [];
-  if (n >= MIN_RESPONSES) {
-    top = SLOTS.map((sl) => ({ slot: sl, ...scores[sl.id] }))
-      .filter((x) => x.total > 0)
-      .sort((a, b) => b.total - a.total || b.yes - a.yes)
-      .slice(0, 3);
-  }
-  const topScore = top[0]?.total || 0;
-  const highlight = new Set(top.filter((x) => x.total === topScore).map((x) => x.slot.id));
-  const dayHasBest = (dayId) => SLOTS.some((sl) => sl.dayId === dayId && highlight.has(sl.id));
-  const isFirst = (i) => i === 0 || SLOTS[i - 1].dayId !== SLOTS[i].dayId;
-  const isCurr = (id) => t.currentSlot === id;
-  const cellCls = (i, ...extra) => ['v-cell', isFirst(i) ? 'day-start' : '', ...extra].filter(Boolean).join(' ');
-  const slotName = (sl) => `${sl.day} ${sl.time}`;
-
-  const colgroups = '<colgroup><col></colgroup>' +
-    DAYS.map((d) => `<colgroup span="${SLOTS.filter((s2) => s2.dayId === d.id).length}"></colgroup>`).join('');
-
-  const bannerHtml = top.length ? `
-    <div class="best-banner">
-      <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 2l1.6 3.2 3.5.5-2.5 2.5.6 3.5L8 10l-3.2 1.7.6-3.5L3 5.7l3.5-.5z"/></svg>
-      <div><strong>Best time so far</strong>
-        <ol>${top.map((x, i) => {
-          const pct = Math.round((x.yes / n) * 100);
-          const ifn = x.ifneed > 0 ? `, ${x.ifneed} if needed` : '';
-          return `<li>${['1st', '2nd', '3rd'][i]}: ${esc(slotName(x.slot))} — ${x.yes}/${n} available (${pct}%)${ifn}</li>`;
-        }).join('')}</ol>
-      </div>
-    </div>` : '';
-
-  let html = `
-  <div class="poll-header">
-    <div class="group-label" style="color:${t.labelColor};background:${t.labelBg}" aria-hidden="true">${esc(t.label)}</div>
-    <h2 class="poll-title">Availability poll — ${esc(t.label)}</h2>
-    <p class="poll-desc">${esc(t.desc)}</p>
-  </div>
-
-  <div class="input-fields">
-    <div class="input-field-row">
-      <label for="name-${gid}">Name <span class="sr-only">(required)</span></label>
-      <input id="name-${gid}" class="name-input" type="text" data-field="name" placeholder="e.g. Jane Doe"
-        maxlength="60" autocomplete="name" aria-required="true"
-        ${mine ? 'disabled' : ''} value="${esc(s.nameDraft)}">
-    </div>
-    <div class="input-field-row">
-      <label for="email-${gid}">UVA email <span class="sr-only">(required)</span></label>
-      <input id="email-${gid}" class="name-input" type="email" data-field="email" placeholder="e.g. abc1de@${esc(EMAIL_DOMAIN)}"
-        maxlength="80" autocomplete="email" aria-required="true" aria-invalid="false" aria-describedby="email-err-${gid}"
-        ${mine ? 'disabled' : ''} value="${esc(s.emailDraft)}">
-    </div>
-    <span class="input-error-msg" id="email-err-${gid}" aria-live="polite"></span>
-  </div>
-
-  ${s.loadError ? `<p class="load-error" role="alert">Could not load the latest responses. What you see may be out of date. <button type="button" class="link-btn" data-action="retry" style="color:var(--error)">Try again</button></p>` : ''}
-  ${bannerHtml}
-  ${mine ? `
-  <div class="confirmation-banner">
-    <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="9" stroke="#1a3a10" stroke-width="1.5"/><path d="M6 10l3 3 5-5" stroke="#1a3a10" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    <span>${s.justSubmitted ? `Thanks, ${esc((PP[s.myIndex].name || '').split(' ')[0])}! Your response has been saved.` : 'Your response is saved.'} To make changes, edit your row and select Save changes.</span>
-    <button type="button" class="link-btn" data-action="forget">Not you? Respond as someone else</button>
-  </div>` : ''}
-
-  <p class="resp-count"><strong>${n}</strong> response${n !== 1 ? 's' : ''} so far</p>
-  <p class="table-hint">${mine ? 'Edit your row' : 'Use the “Your availability” row'}: activate a cell to cycle available, if needed, unavailable.</p>
-
-  <div class="table-wrap" role="region" aria-label="${esc(t.label)} availability table, scrollable" tabindex="0">
-  <table>
-  <caption class="sr-only">${esc(t.label)} availability by participant, day and time</caption>
-  ${colgroups}
-  <thead>
-    <tr class="day-row">
-      <th class="sticky" scope="col"><span class="sr-only">Participant</span></th>
-      ${DAYS.map((d) => `<th class="day-cell${dayHasBest(d.id) ? ' day-best' : ''}" colspan="${SLOTS.filter((x) => x.dayId === d.id).length}" scope="colgroup">${d.name}</th>`).join('')}
-    </tr>
-    <tr class="head-row">
-      <th class="th-name sticky" scope="col">Participant</th>
-      ${SLOTS.map((sl, i) => {
-        const cls = ['th-slot', isFirst(i) ? 'day-start' : '', highlight.has(sl.id) ? 'best-col' : '', isCurr(sl.id) ? 'curr-hdr' : ''].filter(Boolean).join(' ');
-        return `<th class="${cls}" scope="col">${sl.time}${highlight.has(sl.id) ? '<span aria-hidden="true"> ★</span><span class="sr-only"> (best time so far)</span>' : ''}${isCurr(sl.id) ? '<span class="sr-only"> (current meeting time)</span>' : ''}</th>`;
-      }).join('')}
-    </tr>
-    <tr class="tally-row">
-      <td class="tally-lbl sticky">Votes</td>
-      ${SLOTS.map((sl, i) => {
-        const sc = scores[sl.id];
-        const pct = n > 0 ? Math.round((sc.yes / n) * 100) : 0;
-        const cls = [isFirst(i) ? 'day-start' : '', isCurr(sl.id) ? 'curr-cell' : ''].filter(Boolean).join(' ');
-        return `<td${cls ? ` class="${cls}"` : ''}><div class="tally-inner"><span class="tally-n">${sc.yes}<span class="sr-only"> available for ${esc(slotName(sl))}</span></span><div class="tally-bar" aria-hidden="true"><div class="tally-fill" style="width:${pct}%;background:${t.tally}"></div></div></div></td>`;
-      }).join('')}
-    </tr>
-  </thead>
-  <tbody>`;
-
-  PP.forEach((p, pi) => {
-    const isMine = pi === s.myIndex;
-    const [abg, afg] = AVATARS[pi % AVATARS.length];
-    const votes = votesOf(gid, pi);
-    html += `<tr class="p-row">
-      <th scope="row" class="p-name sticky"><span class="who"><span class="avatar" style="background:${abg};color:${afg}" aria-hidden="true">${esc(initials(p.name))}</span><span>${esc(p.name)}${isMine ? ' <span class="you">(you)</span>' : ''}</span></span>${p.email ? `<span class="p-email">${esc(p.email)}</span>` : ''}</th>
-      ${SLOTS.map((sl, i) => {
-        const v = votes[sl.id] || 'no';
-        const cls = cellCls(i, isCurr(sl.id) ? 'curr-cell' : '', isMine ? 'mine' : '');
-        return isMine
-          ? `<td class="${cls}"><button type="button" class="vcell-btn" data-slot="${sl.id}" aria-label="${esc(slotName(sl))}: ${LABEL[v]}">${vicon(v)}</button></td>`
-          : `<td class="${cls}">${vicon(v)}<span class="sr-only">${esc(slotName(sl))}: ${LABEL[v]}</span></td>`;
-      }).join('')}
-    </tr>`;
-  });
-
-  if (!mine) {
-    html += `<tr class="input-row">
-      <th scope="row" class="in-lbl sticky">Your availability</th>
-      ${SLOTS.map((sl, i) => {
-        const v = s.votes[sl.id] || 'no';
-        const cls = cellCls(i, isCurr(sl.id) ? 'curr-cell' : '');
-        return `<td class="${cls}"><button type="button" class="vcell-btn" data-slot="${sl.id}" aria-label="${esc(slotName(sl))}: ${LABEL[v]}">${vicon(v)}</button></td>`;
-      }).join('')}
-    </tr>`;
-  }
-
-  html += `</tbody></table></div>
-
-  <div class="legend">
-    <span class="leg"><span class="vicon v-yes" aria-hidden="true">✓</span> Available</span>
-    <span class="leg"><span class="vicon v-ifneed" aria-hidden="true">~</span> If needed</span>
-    <span class="leg"><span class="vicon v-no leg-no" aria-hidden="true"></span> Unavailable</span>
-    ${top.length ? '<span class="leg"><span class="vicon v-ifneed" aria-hidden="true" style="font-size:13px">★</span> Best time so far</span>' : ''}
-    ${t.currentSlot ? '<span class="leg"><span class="leg-curr" aria-hidden="true"></span> Current meeting time</span>' : ''}
-  </div>
-
-  <div class="submit-row">
-    <button type="button" class="btn-submit" id="submit-${gid}" aria-describedby="hint-${gid}" ${s.saving ? 'aria-disabled="true"' : ''}>
-      ${s.saving ? 'Saving…' : mine ? 'Save changes' : 'Add my availability'}
-    </button>
-    <span class="submit-hint" id="hint-${gid}"></span>
-  </div>
-  <p class="storage-note">Responses are visible to anyone with this page's link.</p>`;
-
-  panel.innerHTML = html;
-
-  const newWrap = panel.querySelector('.table-wrap');
-  if (newWrap) { newWrap.scrollLeft = scrollLeft; newWrap.scrollTop = scrollTop; }
-  restoreFocus(panel, focusInfo);
-  updateSubmitState(gid);
-}
-
-/* ---------- actions ---------- */
-function toggleVote(gid, slotId) {
-  const s = state[gid];
-  const next = cycle(s.votes[slotId] || 'no');
-  if (next === 'no') delete s.votes[slotId]; else s.votes[slotId] = next;
-  s.dirty = true;
-  renderGroup(gid);
-}
-
-function forget(gid) {
-  clearMyRecord(gid);
-  Object.assign(state[gid], { myIndex: -1, votes: {}, nameDraft: '', emailDraft: '', dirty: false });
-  renderGroup(gid);
-  $('name-' + gid)?.focus();
-}
-
-async function submit(gid) {
-  const s = state[gid];
-  const { ok, hint } = canSubmit(gid);
-  if (s.saving) return;
-  if (!ok) { showToast(hint); return; }
-  const rec = s.myIndex >= 0 ? s.participants[s.myIndex] : null;
-  const name = rec ? rec.name : s.nameDraft.trim();
-  const email = (rec ? rec.email : s.emailDraft.trim()).toLowerCase();
-
-  s.saving = true;
-  renderGroup(gid);
-  try {
-    const saved = await postResponse(gid, { name, email, votes: s.votes });
-    saveMyRecord(gid, saved);
-    s.dirty = false;
-    s.justSubmitted = true;
-    const idx = s.participants.findIndex((p) => (p.email || '').toLowerCase() === saved.email);
-    if (idx >= 0) s.participants[idx] = saved; else s.participants.push(saved);
-    applyServer(gid, s.participants);
-    showToast(`Thanks, ${name.split(' ')[0]}! Your response has been saved.`);
-    await refresh(gid); // pick up other people's latest votes; keeps our copy if the fetch fails
-  } catch (err) {
-    showToast(`Could not save: ${err.message}. Please try again.`);
-  } finally {
-    s.saving = false;
-    renderGroup(gid);
-    s.justSubmitted = false;
-  }
-}
-
-function wirePanel(gid) {
-  const panel = $('panel-' + gid);
-  panel.addEventListener('click', (e) => {
-    const slotBtn = e.target.closest('.vcell-btn');
-    if (slotBtn) { toggleVote(gid, slotBtn.dataset.slot); return; }
-    if (e.target.closest('.btn-submit')) { submit(gid); return; }
-    const act = e.target.closest('[data-action]')?.dataset.action;
-    if (act === 'forget') forget(gid);
-    if (act === 'retry') refresh(gid).then(() => renderGroup(gid));
-  });
-  panel.addEventListener('input', (e) => {
-    const f = e.target.dataset?.field;
-    if (!f) return;
-    const s = state[gid];
-    if (f === 'name') s.nameDraft = e.target.value;
-    else if (f === 'email') s.emailDraft = e.target.value;
-    s.dirty = true;
-    updateSubmitState(gid);
-  });
+async function api(path, { method = 'GET', body, admin = false } = {}) {
+  const headers = {};
+  if (body) headers['Content-Type'] = 'application/json';
+  if (admin) headers['x-admin-code'] = adminCode || '';
+  const r = await fetch(`${API}/${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined, cache: 'no-store' });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(data.error || `Request failed (${r.status})`), { status: r.status });
+  return data;
 }
 
 /* ---------- tabs ---------- */
-function selectTeam(id, { focusTab = false, updateHash = true, fetchFresh = true } = {}) {
-  TEAMS.forEach((t) => {
-    const sel = t.id === id;
-    const tab = $('tab-' + t.id);
-    tab.setAttribute('aria-selected', String(sel));
-    tab.tabIndex = sel ? 0 : -1;
-    $('panel-' + t.id).hidden = !sel;
+const TABS = ['mine', 'overlap', 'admin'];
+const visibleTabs = () => TABS.filter((t) => !$(`tab-btn-${t}`).hidden);
+
+function selectTab(name, focusTab = false) {
+  TABS.forEach((t) => {
+    const sel = t === name;
+    const btn = $(`tab-btn-${t}`);
+    btn.setAttribute('aria-selected', String(sel));
+    btn.tabIndex = sel ? 0 : -1;
+    $(`tab-${t}`).hidden = !sel;
   });
-  if (focusTab) $('tab-' + id).focus();
-  if (updateHash) history.replaceState(null, '', '#' + id);
-  if (fetchFresh) refresh(id).then(() => renderGroup(id));
+  if (focusTab) $(`tab-btn-${name}`).focus();
+  if (name === 'overlap') renderOverlap();
+  if (name === 'admin' && adminCode) refreshAdmin().then(renderRoster).catch(() => {});
+}
+$('tablist').addEventListener('click', (e) => {
+  const b = e.target.closest('[role="tab"]');
+  if (b) selectTab(b.id.replace('tab-btn-', ''));
+});
+$('tablist').addEventListener('keydown', (e) => {
+  const tabs = visibleTabs();
+  const cur = tabs.indexOf(document.activeElement.id.replace('tab-btn-', ''));
+  if (cur < 0) return;
+  const next = { ArrowRight: (cur + 1) % tabs.length, ArrowLeft: (cur + tabs.length - 1) % tabs.length, Home: 0, End: tabs.length - 1 }[e.key];
+  if (next === undefined) return;
+  e.preventDefault();
+  selectTab(tabs[next], true);
+});
+
+/* ---------- shared grid builder + keyboard navigation ---------- */
+// Rows = 30-minute times, columns = days. Real table so row/column headers are announced.
+function buildGrid(table, caption, makeCell) {
+  table.replaceChildren(
+    el('caption', { class: 'sr-only', text: caption }),
+    el('thead', {}, el('tr', {},
+      el('th', { scope: 'col', class: 'corner', text: 'Time' }),
+      DAYS.map((d) => el('th', { scope: 'col' }, el('span', { class: 'd-full', text: d.name }), el('span', { class: 'd-short', 'aria-hidden': 'true', text: d.name.slice(0, 3) }))))),
+    el('tbody', {}, SLOTS_BY_DAY[DAYS[0].id].map((first, r) =>
+      el('tr', { class: first.startMin % 60 === 0 ? 'hour-start' : '' },
+        el('th', { scope: 'row', text: first.start }),
+        DAYS.map((d, c) => el('td', {}, makeCell(SLOTS_BY_DAY[d.id][r], r, c)))))));
+  resetRoving(table);
 }
 
-function buildShell() {
-  $('tablist').innerHTML = TEAMS.map((t) =>
-    `<button type="button" class="group-tab" role="tab" id="tab-${t.id}" data-team="${t.id}" aria-selected="false" aria-controls="panel-${t.id}" tabindex="-1"><span class="dot" style="background:${t.dot}" aria-hidden="true"></span>${esc(t.label)}</button>`).join('');
-  $('panels').innerHTML = TEAMS.map((t) =>
-    `<div id="panel-${t.id}" class="panel" role="tabpanel" aria-labelledby="tab-${t.id}" hidden></div>`).join('');
-
-  const ids = TEAMS.map((t) => t.id);
-  $('tablist').addEventListener('click', (e) => {
-    const b = e.target.closest('[data-team]');
-    if (b) selectTeam(b.dataset.team);
+// Roving tabindex: one tab stop per grid, arrow keys move between cells.
+function resetRoving(table) {
+  const btns = [...table.querySelectorAll('.cell-btn')];
+  btns.forEach((b, i) => { b.tabIndex = i === 0 ? 0 : -1; });
+}
+function attachRoving(table) {
+  table.addEventListener('focusin', (e) => {
+    const b = e.target.closest('.cell-btn');
+    if (!b) return;
+    table.querySelectorAll('.cell-btn').forEach((x) => { x.tabIndex = x === b ? 0 : -1; });
   });
-  $('tablist').addEventListener('keydown', (e) => {
-    const cur = ids.indexOf(document.activeElement?.dataset?.team);
-    if (cur < 0) return;
-    const next = { ArrowRight: (cur + 1) % ids.length, ArrowLeft: (cur + ids.length - 1) % ids.length, Home: 0, End: ids.length - 1 }[e.key];
-    if (next === undefined) return;
+  table.addEventListener('keydown', (e) => {
+    const b = e.target.closest('.cell-btn');
+    if (!b) return;
+    let r = +b.dataset.row, c = +b.dataset.col;
+    if (e.key === 'ArrowRight') c = Math.min(c + 1, DAYS.length - 1);
+    else if (e.key === 'ArrowLeft') c = Math.max(c - 1, 0);
+    else if (e.key === 'ArrowDown') r = Math.min(r + 1, ROWS - 1);
+    else if (e.key === 'ArrowUp') r = Math.max(r - 1, 0);
+    else if (e.key === 'Home') c = 0;
+    else if (e.key === 'End') c = DAYS.length - 1;
+    else return;
     e.preventDefault();
-    selectTeam(ids[next], { focusTab: true });
+    table.querySelector(`.cell-btn[data-row="${r}"][data-col="${c}"]`)?.focus();
   });
-  ids.forEach(wirePanel);
 }
 
-/* ---------- boot ---------- */
-async function boot() {
-  buildShell();
-  TEAMS.forEach((t) => { state[t.id] = newState(); });
-  const loader = $('app-loader');
-  loader.hidden = false;
-  await Promise.all(TEAMS.map((t) => refresh(t.id)));
-  loader.hidden = true;
-  TEAMS.forEach((t) => renderGroup(t.id));
-  const fromHash = location.hash.slice(1);
-  selectTeam(byId[fromHash] ? fromHash : TEAMS[0].id, { updateHash: false, fetchFresh: false });
+/* ================= MY AVAILABILITY ================= */
+const editor = { active: false, gid: null, email: null, avail: new Set(), dirty: false };
+const editorGrid = $('editor-grid');
+attachRoving(editorGrid);
+
+function buildIdentityControls() {
+  $('team-radios').replaceChildren(...TEAMS.map((t) =>
+    el('label', {}, el('input', { type: 'radio', name: 'team', value: t.id }), t.label)));
+  $('qf-days').replaceChildren(...DAYS.map((d) => el('div', { class: 'qf-day' },
+    el('span', { class: 'qf-name', text: d.name }),
+    el('button', { type: 'button', class: 'qf-btn qf-free', 'data-day': d.id, 'data-free': '1', 'aria-label': `Mark all of ${d.name} free`, text: 'Free' }),
+    el('button', { type: 'button', class: 'qf-btn qf-busy', 'data-day': d.id, 'data-free': '0', 'aria-label': `Mark all of ${d.name} busy`, text: 'Busy' }))));
 }
 
-boot();
+function setDirty(v) {
+  editor.dirty = v;
+  $('unsaved-flag').hidden = !v;
+  if (v) $('saved-flag').hidden = true;
+}
+window.addEventListener('beforeunload', (e) => { if (editor.dirty) { e.preventDefault(); e.returnValue = ''; } });
+
+function renderEditorCell(b) {
+  const slot = SLOT_BY_ID[b.dataset.slot];
+  const free = editor.avail.has(slot.id);
+  b.classList.toggle('available', free);
+  b.textContent = free ? 'Free' : 'Busy';
+  b.setAttribute('aria-label', `${slot.day} ${slot.time}: ${free ? 'free' : 'busy'}`);
+}
+function setCell(b, free) {
+  const id = b.dataset.slot;
+  if (editor.avail.has(id) === free) return;
+  if (free) editor.avail.add(id); else editor.avail.delete(id);
+  renderEditorCell(b);
+  setDirty(true);
+}
+function syncEditorGrid() {
+  editorGrid.querySelectorAll('.cell-btn').forEach(renderEditorCell);
+}
+
+function drawEditorGrid() {
+  buildGrid(editorGrid, 'Availability, 30-minute blocks by day. Each button switches one block between free and busy.', (slot, r, c) => {
+    const b = el('button', { type: 'button', class: 'cell-btn', 'data-slot': slot.id, 'data-row': r, 'data-col': c });
+    renderEditorCell(b);
+    return b;
+  });
+}
+
+// Mouse/pen: press and drag to paint. Touch and keyboard: activate toggles one block.
+let dragging = false, dragValue = false, suppressClick = false;
+editorGrid.addEventListener('pointerdown', (e) => {
+  if (e.pointerType === 'touch' || e.button !== 0) return;
+  const b = e.target.closest('.cell-btn');
+  if (!b) return;
+  e.preventDefault();
+  dragging = true; suppressClick = true;
+  dragValue = !editor.avail.has(b.dataset.slot);
+  setCell(b, dragValue);
+  b.focus();
+});
+editorGrid.addEventListener('pointerover', (e) => {
+  if (!dragging) return;
+  const b = e.target.closest('.cell-btn');
+  if (b) setCell(b, dragValue);
+});
+const endDrag = () => { if (dragging) { dragging = false; setTimeout(() => { suppressClick = false; }, 0); } };
+document.addEventListener('pointerup', endDrag);
+document.addEventListener('pointercancel', endDrag);
+editorGrid.addEventListener('click', (e) => {
+  if (suppressClick) return;
+  const b = e.target.closest('.cell-btn');
+  if (b) setCell(b, !editor.avail.has(b.dataset.slot));
+});
+
+// Quick fill: one day at a time.
+$('qf-days').addEventListener('click', (e) => {
+  const b = e.target.closest('.qf-btn');
+  if (!b || !editor.active) return;
+  const day = DAYS.find((d) => d.id === b.dataset.day);
+  const free = b.dataset.free === '1';
+  SLOTS_BY_DAY[day.id].forEach((s) => (free ? editor.avail.add(s.id) : editor.avail.delete(s.id)));
+  syncEditorGrid();
+  setDirty(true);
+  say(`${day.name}: all blocks marked ${free ? 'free' : 'busy'}. Remember to save.`);
+});
+
+function identityFields() {
+  return {
+    name: $('name-input').value.trim(),
+    email: $('email-input').value.trim().toLowerCase(),
+    gid: document.querySelector('input[name="team"]:checked')?.value || null,
+  };
+}
+function setIdentityError(msg, ...invalid) {
+  $('identity-error').textContent = msg;
+  ['name-input', 'email-input'].forEach((id) => $(id).setAttribute('aria-invalid', String(invalid.includes(id))));
+}
+['name-input', 'email-input'].forEach((id) => $(id).addEventListener('input', () => setIdentityError('')));
+$('team-radios').addEventListener('change', () => setIdentityError(''));
+
+function lockIdentity(locked) {
+  $('email-input').disabled = locked;
+  document.querySelectorAll('input[name="team"]').forEach((r) => { r.disabled = locked; });
+  $('load-entry-btn').hidden = locked;
+  $('start-over-btn').hidden = !locked;
+}
+
+function openEditor({ gid, email, name, slots, existing, asAdmin }) {
+  editor.active = true; editor.gid = gid; editor.email = email;
+  editor.avail = new Set((slots || []).filter((id) => SLOT_BY_ID[id]));
+  $('name-input').value = name;
+  $('email-input').value = email;
+  const radio = document.querySelector(`input[name="team"][value="${gid}"]`);
+  if (radio) radio.checked = true;
+  lockIdentity(true);
+  setIdentityError('');
+  $('editor-heading').textContent = `Availability for ${name} (${teamLabel(gid)})`;
+  $('editor-subheading').textContent = asAdmin
+    ? 'You are editing this response as an admin.'
+    : existing ? 'Your saved availability is loaded. Changes are not saved until you select Save my availability.'
+               : 'New response. Every block starts as Busy until you mark it Free.';
+  $('editor-card').hidden = false;
+  $('saved-flag').hidden = true;
+  setDirty(false);
+  drawEditorGrid();
+}
+
+$('load-entry-btn').addEventListener('click', async () => {
+  const { name, email, gid } = identityFields();
+  if (!name) return setIdentityError('Enter your full name.', 'name-input'), $('name-input').focus();
+  if (!EMAIL_RE.test(email)) return setIdentityError(`Enter a valid @${EMAIL_DOMAIN} email address.`, 'email-input'), $('email-input').focus();
+  if (!gid) return setIdentityError('Choose your project team.'), document.querySelector('input[name="team"]').focus();
+  const btn = $('load-entry-btn');
+  btn.setAttribute('aria-disabled', 'true'); btn.textContent = 'Loading…';
+  try {
+    const { participant } = await api(`get-response?gid=${encodeURIComponent(gid)}&email=${encodeURIComponent(email)}`);
+    openEditor({ gid, email, name: participant?.name || name, slots: participant?.slots, existing: !!participant });
+    say(participant ? 'Loaded your saved availability.' : 'Started a new response.');
+    $('editor-heading').focus();
+  } catch (err) {
+    say(`Could not load: ${err.message}`, 'error');
+  } finally {
+    btn.removeAttribute('aria-disabled'); btn.textContent = 'Load my grid';
+  }
+});
+
+$('start-over-btn').addEventListener('click', () => {
+  if (editor.dirty && !window.confirm('You have unsaved changes. Discard them?')) return;
+  editor.active = false; editor.dirty = false; editor.avail = new Set();
+  $('editor-card').hidden = true;
+  lockIdentity(false);
+  setDirty(false);
+  say('');
+  $('email-input').focus();
+});
+
+$('save-entry-btn').addEventListener('click', async () => {
+  if (!editor.active) return;
+  const name = $('name-input').value.trim();
+  if (!name) { say('Enter your full name before saving.', 'error'); $('name-input').focus(); return; }
+  if (editor.avail.size === 0) { say('Mark at least one block as Free before saving.', 'error'); return; }
+  const btn = $('save-entry-btn');
+  btn.setAttribute('aria-disabled', 'true'); btn.textContent = 'Saving…';
+  try {
+    const { participant } = await api('save-response', { method: 'POST', body: { gid: editor.gid, name, email: editor.email, slots: [...editor.avail] } });
+    setDirty(false);
+    const flag = $('saved-flag');
+    flag.textContent = `Saved at ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+    flag.hidden = false;
+    $('editor-heading').textContent = `Availability for ${participant.name} (${teamLabel(editor.gid)})`;
+    say(`Saved ${participant.slots.length} free blocks for ${participant.name}.`);
+  } catch (err) {
+    say(`Could not save: ${err.message}. Your changes are still on this page; try again.`, 'error');
+  } finally {
+    btn.removeAttribute('aria-disabled'); btn.textContent = 'Save my availability';
+  }
+});
+
+/* ================= ADMIN ================= */
+let adminCode = null;
+let adminRows = [];
+const sort = { key: 'gid', dir: 'asc' };
+
+const storedCode = () => { try { return sessionStorage.getItem(SS_ADMIN); } catch { return null; } };
+const storeCode = (c) => { try { c ? sessionStorage.setItem(SS_ADMIN, c) : sessionStorage.removeItem(SS_ADMIN); } catch { /* ignore */ } };
+
+async function refreshAdmin() {
+  try {
+    adminRows = (await api('admin-responses', { admin: true })).participants;
+  } catch (err) {
+    if (err.status === 401) lockAdmin('Admin session ended. Enter the code again.');
+    throw err;
+  }
+}
+
+function showAdmin(on) {
+  $('admin-gate-card').hidden = on;
+  $('admin-panel').hidden = !on;
+  $('tab-btn-overlap').hidden = !on;
+}
+
+async function unlock(code, silent = false) {
+  adminCode = code;
+  try {
+    await refreshAdmin();
+  } catch (err) {
+    adminCode = null;
+    if (!silent) $('admin-error').textContent = err.status === 401 ? 'That code is not correct.' : err.message;
+    return false;
+  }
+  storeCode(code);
+  $('admin-error').textContent = '';
+  $('admin-code-input').value = '';
+  showAdmin(true);
+  renderRoster();
+  say('Admin view unlocked.');
+  return true;
+}
+
+function lockAdmin(msg) {
+  adminCode = null; adminRows = []; storeCode(null);
+  showAdmin(false);
+  if (!$('tab-overlap').hidden) selectTab('admin');
+  if (msg) $('admin-error').textContent = msg;
+}
+
+$('admin-login-btn').addEventListener('click', async () => {
+  const code = $('admin-code-input').value;
+  if (!code) { $('admin-error').textContent = 'Enter the admin code.'; return; }
+  const btn = $('admin-login-btn');
+  btn.setAttribute('aria-disabled', 'true');
+  await unlock(code);
+  btn.removeAttribute('aria-disabled');
+  if (adminCode) $('admin-team-filter').focus(); else $('admin-code-input').focus();
+});
+$('admin-code-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('admin-login-btn').click(); });
+$('admin-lock-btn').addEventListener('click', () => { lockAdmin(''); say('Admin view locked.'); $('admin-code-input').focus(); });
+$('admin-refresh-btn').addEventListener('click', async () => {
+  try { await refreshAdmin(); renderRoster(); say('Responses refreshed.'); } catch (err) { say(`Could not refresh: ${err.message}`, 'error'); }
+});
+$('admin-team-filter').addEventListener('change', renderRoster);
+
+const SORT_NAMES = { gid: 'project team', name: 'name', updatedAt: 'last updated', count: 'free blocks' };
+function sortedRows() {
+  const filter = $('admin-team-filter').value;
+  const teamIdx = (g) => TEAMS.findIndex((t) => t.id === g);
+  const by = {
+    gid: (a, b) => teamIdx(a.gid) - teamIdx(b.gid),
+    name: (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }),
+    updatedAt: (a, b) => (a.updatedAt || '').localeCompare(b.updatedAt || ''),
+    count: (a, b) => a.slots.length - b.slots.length,
+  };
+  const dir = sort.dir === 'asc' ? 1 : -1;
+  return adminRows
+    .filter((r) => filter === 'all' || r.gid === filter)
+    .sort((a, b) => dir * by[sort.key](a, b) || by.gid(a, b) || by.name(a, b));
+}
+
+function renderRoster() {
+  const rows = sortedRows();
+  // summary (always across all teams)
+  const counts = TEAMS.map((t) => `${t.label}: ${adminRows.filter((r) => r.gid === t.id).length}`).join(' · ');
+  const unique = new Set(adminRows.map((r) => r.email)).size;
+  $('admin-summary').textContent = `${adminRows.length} responses from ${unique} people. ${counts}.`;
+
+  // headers
+  document.querySelectorAll('#roster-table th[data-key]').forEach((th) => {
+    const on = th.dataset.key === sort.key;
+    th.setAttribute('aria-sort', on ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none');
+    th.querySelector('.sort-ind').textContent = on ? (sort.dir === 'asc' ? '▲' : '▼') : '';
+  });
+
+  const body = $('roster-body');
+  if (rows.length === 0) {
+    body.replaceChildren(el('tr', {}, el('td', { colspan: '6', text: 'No responses yet.' })));
+    return;
+  }
+  body.replaceChildren(...rows.map((r) => el('tr', {},
+    el('td', {}, el('span', { class: 'team-chip', text: teamLabel(r.gid) })),
+    el('td', { text: r.name }),
+    el('td', { text: r.email }),
+    el('td', { text: r.updatedAt ? new Date(r.updatedAt).toLocaleString() : '' }),
+    el('td', { text: `${r.slots.length} of ${SLOTS.length}` }),
+    el('td', { class: 'actions' },
+      el('button', { type: 'button', class: 'btn btn-secondary', 'data-act': 'edit', 'data-gid': r.gid, 'data-email': r.email, 'aria-label': `Edit availability for ${r.name}, ${teamLabel(r.gid)}`, text: 'Edit' }),
+      el('button', { type: 'button', class: 'btn btn-danger', 'data-act': 'delete', 'data-gid': r.gid, 'data-email': r.email, 'aria-label': `Delete response for ${r.name}, ${teamLabel(r.gid)}`, text: 'Delete' })))));
+}
+
+$('roster-table').addEventListener('click', async (e) => {
+  const s = e.target.closest('.sort-btn');
+  if (s) {
+    const key = s.dataset.sort;
+    sort.dir = sort.key === key && sort.dir === 'asc' ? 'desc' : 'asc';
+    sort.key = key;
+    renderRoster();
+    say(`Sorted by ${SORT_NAMES[key]}, ${sort.dir === 'asc' ? 'ascending' : 'descending'}.`);
+    document.querySelector(`.sort-btn[data-sort="${key}"]`).focus();
+    return;
+  }
+  const b = e.target.closest('[data-act]');
+  if (!b) return;
+  const row = adminRows.find((r) => r.gid === b.dataset.gid && r.email === b.dataset.email);
+  if (!row) return;
+  if (b.dataset.act === 'edit') {
+    if (editor.dirty && !window.confirm('You have unsaved changes on the My availability tab. Discard them?')) return;
+    openEditor({ gid: row.gid, email: row.email, name: row.name, slots: row.slots, existing: true, asAdmin: true });
+    selectTab('mine');
+    $('editor-heading').focus();
+  } else if (b.dataset.act === 'delete') {
+    if (!window.confirm(`Delete ${row.name}'s ${teamLabel(row.gid)} response? This cannot be undone.`)) return;
+    try {
+      await api('admin-delete', { method: 'POST', admin: true, body: { gid: row.gid, email: row.email } });
+      await refreshAdmin();
+      renderRoster();
+      say(`Deleted ${row.name}'s ${teamLabel(row.gid)} response.`);
+      $('admin-team-filter').focus();
+    } catch (err) {
+      say(`Could not delete: ${err.message}`, 'error');
+    }
+  }
+});
+
+/* ================= TEAM OVERLAP (admin) ================= */
+const ov = { team: 'all', excluded: new Set(), selectedSlot: null };
+const ovGrid = $('ov-grid');
+attachRoving(ovGrid);
+
+// "All teams": a person on several teams counts once (their most recent response).
+function overlapEntries() {
+  const rows = ov.team === 'all'
+    ? [...adminRows.reduce((m, r) => {
+        const prev = m.get(r.email);
+        if (!prev || (r.updatedAt || '') > (prev.updatedAt || '')) m.set(r.email, r);
+        return m;
+      }, new Map()).values()]
+    : adminRows.filter((r) => r.gid === ov.team);
+  return rows
+    .map((r) => ({
+      name: r.name, email: r.email,
+      teams: adminRows.filter((x) => x.email === r.email).map((x) => teamLabel(x.gid)),
+      set: new Set(r.slots),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+}
+
+async function renderOverlap() {
+  if (!adminCode) return;
+  try { await refreshAdmin(); } catch { return; }
+  drawPeople();
+  drawOverlap();
+}
+
+function fillOverlapSelects() {
+  const opts = (allLabel) => [el('option', { value: 'all', text: allLabel }), ...TEAMS.map((t) => el('option', { value: t.id, text: t.label }))];
+  $('ov-team').replaceChildren(...opts('All teams (whole group)'));
+  $('admin-team-filter').replaceChildren(...opts('All teams'));
+}
+
+function drawPeople() {
+  const entries = overlapEntries();
+  const box = $('ov-people');
+  if (entries.length === 0) { box.replaceChildren(el('span', { class: 'muted', text: 'No responses yet.' })); return; }
+  box.replaceChildren(...entries.map((p) => {
+    const cb = el('input', { type: 'checkbox', value: p.email });
+    cb.checked = !ov.excluded.has(p.email);
+    return el('label', {}, cb, ov.team === 'all' ? `${p.name} (${p.teams.join(', ')})` : p.name);
+  }));
+}
+
+function windowsFor(included, k) {
+  const out = [];
+  DAYS.forEach((d) => {
+    const daySlots = SLOTS_BY_DAY[d.id];
+    for (let i = 0; i + k <= daySlots.length; i++) {
+      const win = daySlots.slice(i, i + k);
+      const free = included.filter((p) => win.every((s) => p.set.has(s.id)));
+      if (free.length) out.push({ day: d, first: win[0], last: win[k - 1], free, order: out.length });
+    }
+  });
+  return out.sort((a, b) => b.free.length - a.free.length || a.order - b.order);
+}
+
+function drawOverlap() {
+  const all = overlapEntries();
+  const included = all.filter((p) => !ov.excluded.has(p.email));
+  const n = included.length;
+  const k = +$('ov-length').value;
+  const lengthText = $('ov-length').selectedOptions[0].textContent;
+
+  $('ov-note').textContent = `${n} of ${all.length} ${all.length === 1 ? 'person' : 'people'} included.` +
+    (ov.team === 'all' ? ' People on more than one team are counted once.' : '');
+  $('ov-results-heading').textContent = `Best times for a ${lengthText} meeting`;
+
+  // grid of per-block counts
+  const count = (id) => included.filter((p) => p.set.has(id)).length;
+  buildGrid(ovGrid, 'Number of people free in each 30-minute block, by day.', (slot, r, c) => {
+    const cnt = count(slot.id);
+    const bin = cnt === 0 || n === 0 ? '' : String(Math.ceil((cnt / n) * 4));
+    const b = el('button', {
+      type: 'button', class: `cell-btn heat${bin ? '-' + bin : ''}`,
+      'data-slot': slot.id, 'data-row': r, 'data-col': c,
+      'aria-label': `${slot.day} ${slot.time}: ${cnt} of ${n} free`,
+      text: cnt ? String(cnt) : '–',
+    });
+    return b;
+  });
+  $('slot-detail').textContent = '';
+
+  // best windows
+  const list = $('ov-results');
+  if (n === 0) { list.replaceChildren(el('li', { text: 'No responses in this selection yet.' })); return; }
+  const wins = windowsFor(included, k).slice(0, 12);
+  list.replaceChildren(...wins.map((w) => {
+    const missing = included.filter((p) => !w.free.includes(p)).map((p) => p.name);
+    const who = w.free.length === n ? `Everyone free (${n} of ${n})`
+      : `${w.free.length} of ${n} free. Not free: ${missing.join(', ')}`;
+    return el('li', {}, el('span', { class: 'when', text: `${w.day.name} ${rangeLabel(w.first, w.last)}` }), el('span', { class: 'who', text: who }));
+  }));
+}
+
+$('ov-team').addEventListener('change', () => { ov.team = $('ov-team').value; ov.excluded.clear(); drawPeople(); drawOverlap(); });
+$('ov-length').addEventListener('change', drawOverlap);
+$('ov-people').addEventListener('change', (e) => {
+  const cb = e.target.closest('input[type="checkbox"]');
+  if (!cb) return;
+  if (cb.checked) ov.excluded.delete(cb.value); else ov.excluded.add(cb.value);
+  drawOverlap();
+});
+ovGrid.addEventListener('click', (e) => {
+  const b = e.target.closest('.cell-btn');
+  if (!b) return;
+  const slot = SLOT_BY_ID[b.dataset.slot];
+  const included = overlapEntries().filter((p) => !ov.excluded.has(p.email));
+  const free = included.filter((p) => p.set.has(slot.id)).map((p) => p.name);
+  const busy = included.filter((p) => !p.set.has(slot.id)).map((p) => p.name);
+  ovGrid.querySelectorAll('.selected').forEach((x) => x.classList.remove('selected'));
+  b.classList.add('selected');
+  $('slot-detail').textContent = `${slot.day} ${slot.time}. Free (${free.length}): ${free.join(', ') || 'no one'}. Busy (${busy.length}): ${busy.join(', ') || 'no one'}.`;
+});
+
+/* ================= boot ================= */
+buildIdentityControls();
+fillOverlapSelects();
+selectTab('mine');
+const saved = storedCode();
+if (saved) unlock(saved, true);

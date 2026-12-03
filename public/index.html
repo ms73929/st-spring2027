@@ -4,36 +4,181 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Team Scheduling</title>
-<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<a class="skip-link" href="#main-content">Skip to poll content</a>
+<a class="skip-link" href="#main-content">Skip to main content</a>
 
 <header class="app-header">
-  <h1 class="app-title">Team Scheduling</h1>
-  <p class="app-context">We are coordinating meeting times for the <strong>Captioning</strong>, <strong>Pressbooks</strong>, and <strong>Documents</strong> teams. Please indicate your availability for every team you are part of.</p>
-  <ol class="instructions" aria-label="How to complete this poll">
-    <li><span class="step-num" aria-hidden="true">1</span><span><strong>Select one team at a time</strong> from the tabs below to open its poll. You can respond for more than one team.</span></li>
-    <li><span class="step-num" aria-hidden="true">2</span><span><strong>Enter your full name and UVA email</strong>. No login required.</span></li>
-    <li><span class="step-num" aria-hidden="true">3</span><span><strong>Activate time slots</strong> to cycle your response. The default is unavailable. Activate once for available&nbsp;(✓), twice for if needed&nbsp;(~), and a third time to return to unavailable. Mark every time you could meet. At least one slot must be available (✓).</span></li>
-    <li><span class="step-num" aria-hidden="true">4</span><span><strong>Select <em>Add my availability</em></strong> to save. You can edit your saved response later from the same browser.</span></li>
-    <li><span class="step-num" aria-hidden="true">5</span><span><strong>Repeat</strong> for each team you are part of.</span></li>
-  </ol>
+  <h1>Team Scheduling</h1>
+  <p>Mark the 30-minute blocks (8:00 AM to 4:00 PM, Monday to Friday) when you are free to meet. Choose your project team, mark your free times, and save.</p>
+  <div class="tabs" role="tablist" aria-label="Sections" id="tablist">
+    <button type="button" role="tab" id="tab-btn-mine" aria-selected="true" aria-controls="tab-mine">My availability</button>
+    <button type="button" role="tab" id="tab-btn-overlap" aria-selected="false" aria-controls="tab-overlap" tabindex="-1" hidden>Team overlap</button>
+    <button type="button" role="tab" id="tab-btn-admin" aria-selected="false" aria-controls="tab-admin" tabindex="-1">Admin</button>
+  </div>
 </header>
 
 <main id="main-content" tabindex="-1">
-  <div id="app-loader" class="app-loader" role="status" hidden>
-    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true" class="spinner"><circle cx="12" cy="12" r="10" stroke="#C8CBD2" stroke-width="3"/><path d="M12 2a10 10 0 0 1 10 10" stroke="#232D4B" stroke-width="3" stroke-linecap="round"/></svg>
-    <span>Loading responses…</span>
-  </div>
 
-  <span class="tabs-label" id="tabs-label">3 teams. Select one to begin:</span>
-  <div class="group-tabs" id="tablist" role="tablist" aria-labelledby="tabs-label"></div>
-  <div class="panels" id="panels"></div>
+  <div id="status" class="status-msg" role="status" aria-live="polite"></div>
+
+  <!-- ===================== MY AVAILABILITY ===================== -->
+  <section id="tab-mine" role="tabpanel" aria-labelledby="tab-btn-mine">
+
+    <div class="card" id="identity-card">
+      <h2>Who is this for?</h2>
+      <ol class="steps">
+        <li>Enter your name and UVA email, and choose your project team.</li>
+        <li>Select <strong>Load my grid</strong>. If you already saved a response, it opens for editing.</li>
+        <li>Mark each block <strong>Free</strong> or <strong>Busy</strong>. Every block starts as Busy.</li>
+        <li>Select <strong>Save my availability</strong>. If you are on more than one team, repeat for each team.</li>
+      </ol>
+      <div class="row">
+        <div class="field">
+          <label for="name-input">Full name</label>
+          <input type="text" id="name-input" autocomplete="name" maxlength="60" placeholder="e.g. Jane Doe" aria-describedby="identity-error">
+        </div>
+        <div class="field">
+          <label for="email-input">UVA email</label>
+          <input type="email" id="email-input" autocomplete="email" maxlength="80" placeholder="e.g. abc1de@virginia.edu" aria-describedby="identity-error">
+        </div>
+        <fieldset id="team-fieldset">
+          <legend>Project team</legend>
+          <div id="team-radios"></div>
+        </fieldset>
+      </div>
+      <p id="identity-error" class="field-error" role="alert"></p>
+      <div class="toolbar">
+        <button type="button" class="btn btn-primary" id="load-entry-btn">Load my grid</button>
+        <button type="button" class="btn btn-secondary" id="start-over-btn" hidden>Start over / switch team</button>
+      </div>
+    </div>
+
+    <div class="card" id="editor-card" hidden>
+      <h2 id="editor-heading" tabindex="-1">Editing availability</h2>
+      <p id="editor-subheading" class="muted"></p>
+
+      <fieldset class="quickfill" id="quickfill">
+        <legend>Quick fill a day</legend>
+        <div class="qf-days" id="qf-days"></div>
+      </fieldset>
+
+      <p class="muted">Select a block to switch it between Free and Busy. With a mouse you can also click and drag across blocks to paint several at once. With a block focused, use the arrow keys to move around the grid and Enter or Space to switch it.</p>
+
+      <div class="legend-row" aria-hidden="true">
+        <span class="legend-swatch"><span class="swatch swatch-free"></span> Free</span>
+        <span class="legend-swatch"><span class="swatch swatch-busy"></span> Busy</span>
+      </div>
+
+      <div class="grid-wrapper" id="editor-wrapper" role="region" aria-label="Availability grid, scrollable" tabindex="0">
+        <table class="avail-grid" id="editor-grid"></table>
+      </div>
+
+      <div class="toolbar toolbar-save">
+        <button type="button" class="btn btn-primary" id="save-entry-btn">Save my availability</button>
+        <span id="unsaved-flag" class="flag flag-warn" hidden>Unsaved changes</span>
+        <span id="saved-flag" class="flag flag-ok" hidden></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== TEAM OVERLAP (admin) ===================== -->
+  <section id="tab-overlap" role="tabpanel" aria-labelledby="tab-btn-overlap" hidden>
+    <div class="card">
+      <h2>Find a meeting time</h2>
+      <div class="row">
+        <div class="field">
+          <label for="ov-team">Team</label>
+          <select id="ov-team"></select>
+        </div>
+        <div class="field">
+          <label for="ov-length">Meeting length</label>
+          <select id="ov-length">
+            <option value="1">30 minutes</option>
+            <option value="2" selected>1 hour</option>
+            <option value="3">1 hour 30 minutes</option>
+            <option value="4">2 hours</option>
+          </select>
+        </div>
+        <fieldset id="ov-people-fieldset" class="people-fieldset">
+          <legend>People included</legend>
+          <div class="name-filter-list" id="ov-people"></div>
+        </fieldset>
+      </div>
+      <p class="muted" id="ov-note"></p>
+    </div>
+
+    <div class="card">
+      <h3 id="ov-results-heading">Best times</h3>
+      <ol class="results-list" id="ov-results"></ol>
+    </div>
+
+    <div class="card">
+      <h3>Availability by block</h3>
+      <p class="muted">Each block shows how many of the included people are free. Darker green means more people. Select a block to see who is free.</p>
+      <div class="grid-wrapper" id="ov-wrapper" role="region" aria-label="Team availability grid, scrollable" tabindex="0">
+        <table class="avail-grid" id="ov-grid"></table>
+      </div>
+      <div id="slot-detail" class="status-msg info-box" role="status" aria-live="polite"></div>
+    </div>
+  </section>
+
+  <!-- ===================== ADMIN ===================== -->
+  <section id="tab-admin" role="tabpanel" aria-labelledby="tab-btn-admin" hidden>
+    <div class="card" id="admin-gate-card">
+      <h2>Admin access</h2>
+      <p class="muted">Enter the admin code to see every response, sort by project team, and compare availability. The code is set by the site owner in Netlify.</p>
+      <div class="row">
+        <div class="field">
+          <label for="admin-code-input">Admin code</label>
+          <input type="password" id="admin-code-input" autocomplete="off" aria-describedby="admin-error">
+        </div>
+        <div class="field field-btn">
+          <button type="button" class="btn btn-primary" id="admin-login-btn">Unlock admin view</button>
+        </div>
+      </div>
+      <p id="admin-error" class="field-error" role="alert"></p>
+    </div>
+
+    <div class="card" id="admin-panel" hidden>
+      <h2>All responses</h2>
+      <p class="muted" id="admin-summary"></p>
+      <div class="toolbar">
+        <div class="field">
+          <label for="admin-team-filter">Show team</label>
+          <select id="admin-team-filter"></select>
+        </div>
+        <div class="field field-btn">
+          <button type="button" class="btn btn-secondary" id="admin-refresh-btn">Refresh</button>
+          <button type="button" class="btn btn-secondary" id="admin-lock-btn">Lock admin view</button>
+        </div>
+      </div>
+      <div class="table-scroll" role="region" aria-label="All responses, scrollable" tabindex="0">
+        <table class="roster-table" id="roster-table">
+          <caption class="sr-only">All responses. Use the column header buttons to sort.</caption>
+          <thead>
+            <tr>
+              <th scope="col" data-key="gid" aria-sort="ascending"><button type="button" class="sort-btn" data-sort="gid">Project team <span class="sort-ind" aria-hidden="true"></span></button></th>
+              <th scope="col" data-key="name" aria-sort="none"><button type="button" class="sort-btn" data-sort="name">Name <span class="sort-ind" aria-hidden="true"></span></button></th>
+              <th scope="col">Email</th>
+              <th scope="col" data-key="updatedAt" aria-sort="none"><button type="button" class="sort-btn" data-sort="updatedAt">Last updated <span class="sort-ind" aria-hidden="true"></span></button></th>
+              <th scope="col" data-key="count" aria-sort="none"><button type="button" class="sort-btn" data-sort="count">Free blocks <span class="sort-ind" aria-hidden="true"></span></button></th>
+              <th scope="col"><span class="sr-only">Actions</span></th>
+            </tr>
+          </thead>
+          <tbody id="roster-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <footer class="note">
+    Only the admin can see everyone's responses. There is no per-person login: anyone who knows your UVA email and team can load or change that response, so use your own email.
+  </footer>
 </main>
-
-<div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script type="module" src="app.js"></script>
 </body>
